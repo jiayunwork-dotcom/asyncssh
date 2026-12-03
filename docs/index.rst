@@ -653,6 +653,67 @@ instance:
       :literal:
       :start-line: 29
 
+Atomic uploads
+--------------
+
+When received files are processed by another program as soon as they
+appear, an upload that is interrupted halfway can leave a partial file
+where the consumer expects a complete one. Passing
+``atomic_uploads=True`` to :class:`SFTPServer` along with an existing
+``chroot`` directory switches the server into an atomic staged-upload
+mode which ensures that a name in the published directory always refers
+to the last completely transferred version (or does not exist yet):
+
+   .. include:: ../examples/atomic_upload_sftp_server.py
+      :literal:
+      :start-line: 29
+
+In this mode, SFTP ``open(name, 'wb')`` uploads and plain single-file
+SCP uploads (the ``scp -t name`` form without ``-r`` or ``-p``) are
+written to a private staging directory inside the chroot. The staged
+file is renamed into place with an atomic :func:`os.replace` only after
+all data has been written and the transfer has been finalized: for
+SFTP this means all writes succeeded and an explicit ``CLOSE`` was
+received; for SCP this means all declared bytes were received and the
+sender reported success. The success response is only sent after the
+rename completes, so a client which receives success can rely on the
+new version being visible. If the connection drops, the transfer is
+cancelled, a write fails, or finalization fails, the staging data is
+discarded and the previous version (if any) remains in place. If the
+success response is lost after the publish, the published file is not
+rolled back.
+
+Until publication, opening the target for reading, querying its
+attributes (``stat``/``lstat``), listing the directory, and downloading
+it over SCP all see only the original file or report that the file does
+not exist; staged content is never exposed. A read handle opened before
+a replacement continues to read the previous inode and reaches the end
+of the original version even after the name has been published with the
+new one.
+
+Uploads to the same name are serialized across all sessions and across
+the SFTP and SCP protocols sharing the same chroot: if a later upload
+opens the same name while an earlier one has not yet published or been
+aborted, at most one of them can succeed and the conflicting request
+receives :exc:`SFTPFailure` (reported at open or at close). Other names
+are unaffected, and once an upload finishes its name can be opened and
+replaced again.
+
+The mode is intended for a Linux flat directory owned exclusively by
+one event loop whose initial contents are only regular files. Target
+names must be a single file name in either the ``name`` or ``/name``
+form (the two are the same target); ``.`` and ``..`` and names containing
+path separators are rejected with :exc:`SFTPFailure`. All other SFTP
+requests which modify files or directories (for example ``remove``,
+``mkdir``, ``rmdir``, ``rename``, ``symlink``, ``link``, ``setstat`` and
+``fsetstat``), as well as recursive (``-r``) or
+attribute-preserving (``-p``) SCP uploads, are rejected with
+:exc:`SFTPFailure`. Read-only SFTP and SCP operations continue to work
+against the published directory. Enabling ``atomic_uploads`` without a
+``chroot`` that is an existing directory raises :exc:`ValueError` when
+the :class:`SFTPServer` is constructed. When ``atomic_uploads`` is left
+at its default of ``False``, all previous behavior is unchanged.
+
 Reverse Direction Example
 =========================
 

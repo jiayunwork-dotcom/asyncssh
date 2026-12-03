@@ -3,6 +3,25 @@
 Change Log
 ==========
 
+Release 2.23.0 (unreleased)
+---------------------------
+
+* Added an ``atomic_uploads=True`` option to :class:`SFTPServer` which
+  stages SFTP ``open(name, 'wb')`` and plain single-file SCP uploads in
+  a private directory inside the ``chroot`` and publishes them with an
+  atomic rename only after the complete transfer is finalized (explicit
+  SFTP CLOSE, or all SCP bytes plus the sender's success status).
+  Readers, stat requests and directory listings see only the last
+  complete version while an upload is in progress, interrupted or
+  failed transfers discard their staging data, and same-name uploads
+  are serialized across SFTP and SCP sessions. The mode is restricted
+  to a Linux flat directory of regular files, accepts only a single
+  file name (with an optional leading ``/``), and rejects all other
+  modifying SFTP requests and recursive or preserve-attribute SCP
+  uploads with :exc:`SFTPFailure`. Enabling it without an existing
+  ``chroot`` directory raises :exc:`ValueError`. The default behavior
+  is unchanged when the option is not set.
+
 Release 2.22.0 (21 Dec 2025)
 ----------------------------
 

@@ -35,7 +35,7 @@ import sys
 import time
 from types import TracebackType
 from typing import TYPE_CHECKING, AnyStr, AsyncIterator, Awaitable, Callable
-from typing import Dict, Generic, IO, Iterable, List, Mapping, Optional
+from typing import Dict, Generic, IO, Iterable, List, Mapping, NoReturn, Optional
 from typing import Sequence, Set, Tuple, Type, TypeVar, Union, cast, overload
 from typing_extensions import Literal, Protocol, Self
 
@@ -5930,7 +5930,7 @@ class SFTPServerHandler(SFTPHandler):
 
         if self._server: # pragma: no branch
             for file_obj in list(self._file_handles.values()):
-                result = self._server.close(file_obj)
+                result = self._server.close_abandoned(file_obj)
 
                 if inspect.isawaitable(result):
                     await result
@@ -6968,6 +6968,275 @@ class SFTPServerHandler(SFTPHandler):
         await self.recv_packets()
 
 
+_ATOMIC_STAGING_DIRNAME = b'.asyncssh-atomic-uploads'
+
+# pflags sent by the SFTP client for open(name, 'wb')
+_ATOMIC_WB_PFLAGS = FXF_WRITE | FXF_CREAT | FXF_TRUNC
+
+
+def _atomic_parse_name(path: bytes) -> bytes:
+    """Validate a flat atomic-upload target name
+
+       Atomic upload mode is restricted to a Linux directory containing
+       only regular files and accepts exactly one file name, in either
+       its bare form (``name``) or with a single leading slash
+       (``/name``). The two forms refer to the same target. ``.`` and
+       ``..`` and any name containing a path separator are rejected.
+
+    """
+
+    if not isinstance(path, bytes):
+        path = os.fsencode(path)
+
+    name = path[1:] if path[:1] == b'/' else path
+
+    if (not name or b'/' in name or b'\0' in name or
+            name in (b'.', b'..')):
+        raise SFTPFailure(
+            'Atomic uploads only accept a single file name, optionally '
+            'prefixed by "/"; "." and ".." and paths containing '
+            'directories are not allowed')
+
+    return name
+
+
+class _AtomicUploadHandle:
+    """File-like handle for a file staged before an atomic publish
+
+       Writes are directed to a temporary file in a private staging
+       directory inside the chroot root. The staged file is renamed
+       into place only when the upload is committed (an explicit SFTP
+       CLOSE or a successful SCP transfer). Until commit, the published
+       directory entry is left untouched, so readers, stat requests,
+       directory listings and SCP downloads only see the previous
+       version (or no file at all for a new name).
+
+    """
+
+    def __init__(self, manager: '_AtomicUploadManager', name: bytes,
+                 stage_path: bytes, file_obj: IO[bytes], owner: object):
+        self._manager = manager
+        self._name = name
+        self._final_path = posixpath.join(manager.root, name)
+        self._stage_path = stage_path
+        self._file = file_obj
+        self._owner = owner
+
+        self._deferred = False
+        self._closed = False
+        self._finalized = False
+
+    @property
+    def owner(self) -> object:
+        """The SFTPServer instance which opened this upload"""
+
+        return self._owner
+
+    @property
+    def name(self) -> bytes:
+        """Local path of the staged file (used by fsetstat on Windows)"""
+
+        return self._stage_path
+
+    def defer_commit(self) -> None:
+        """Defer publication until an explicit commit (SCP flow)"""
+
+        self._deferred = True
+
+    def is_deferred(self) -> bool:
+        """Return whether commit/abort is driven explicitly by SCP"""
+
+        return self._deferred
+
+    # File-like interface consumed by SFTPServer.read/write/fstat/...
+
+    def seek(self, offset: int, whence: int = SEEK_SET) -> int:
+        """Seek within the staged file"""
+
+        return self._file.seek(offset, whence)
+
+    def write(self, data: bytes) -> int:
+        """Write data to the staged file"""
+
+        return self._file.write(data)
+
+    def read(self, size: int = -1) -> bytes:
+        """Read data from the staged file"""
+
+        return self._file.read(size)
+
+    def flush(self) -> None:
+        """Flush buffered data to the kernel"""
+
+        self._file.flush()
+
+    def fileno(self) -> int:
+        """Return the underlying file descriptor"""
+
+        return self._file.fileno()
+
+    def close(self) -> None:
+        """Close the staged descriptor without publishing or discarding"""
+
+        if not self._closed:
+            self._closed = True
+            self._file.close()
+
+    def commit(self) -> None:
+        """Publish the staged file atomically over the target name"""
+
+        if self._finalized:
+            return
+
+        self._finalized = True
+
+        try:
+            if not self._closed:
+                self.flush()
+                os.fsync(self._file.fileno())
+                self.close()
+
+            os.replace(self._stage_path, self._final_path)
+        except BaseException as exc:
+            self.close()
+            self._discard_stage()
+            self._manager.release(self._name, self)
+
+            if isinstance(exc, SFTPError):
+                raise
+
+            raise SFTPFailure(
+                f'Atomic upload failed for '
+                f'{self._name.decode("utf-8", "replace")}: {exc}') from exc
+
+        self._manager.release(self._name, self)
+
+    def abort(self) -> None:
+        """Discard the staged upload and release its name reservation"""
+
+        if self._finalized:
+            return
+
+        self._finalized = True
+
+        try:
+            self.close()
+        finally:
+            self._discard_stage()
+            self._manager.release(self._name, self)
+
+    def _discard_stage(self) -> None:
+        """Remove the staged file, ignoring cleanup errors"""
+
+        try:
+            os.unlink(self._stage_path)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            # Best-effort cleanup. The staging directory is private and
+            # filtered from directory listings, and future uploads use
+            # fresh unique stage names.
+            pass
+
+
+class _AtomicUploadManager:
+    """Coordinate atomic uploads to one resolved chroot directory
+
+       A single manager is shared by every :class:`SFTPServer` instance
+       created for the same canonical root path within the event loop.
+       This makes name reservations conflict across SSH connections and
+       across the SFTP and SCP protocols, so a later upload to a name
+       whose previous upload has not yet published or aborted fails
+       immediately even if it arrives over the other protocol.
+
+    """
+
+    def __init__(self, root: bytes):
+        self._root = root
+        self._staging_dir = posixpath.join(root, _ATOMIC_STAGING_DIRNAME)
+        self._uploads: Dict[bytes, _AtomicUploadHandle] = {}
+
+    @property
+    def root(self) -> bytes:
+        """The canonical local directory managed by this manager"""
+
+        return self._root
+
+    def acquire(self, name: bytes, attrs: SFTPAttrs,
+                owner: object) -> _AtomicUploadHandle:
+        """Reserve a name and create a fresh staging file for it"""
+
+        if name in self._uploads:
+            raise SFTPFailure(
+                f'An atomic upload to '
+                f'{name.decode("utf-8", "replace")} is already in progress')
+
+        try:
+            os.makedirs(self._staging_dir, exist_ok=True)
+        except OSError as exc:
+            raise SFTPFailure(
+                f'Unable to create atomic upload staging directory: '
+                f'{exc}') from exc
+
+        stage_id = os.urandom(16).hex().encode('ascii')
+        stage_path = posixpath.join(self._staging_dir, stage_id)
+
+        perms = 0o666 if attrs.permissions is None else attrs.permissions
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+
+        try:
+            flags |= os.O_BINARY
+        except AttributeError: # pragma: no cover
+            pass
+
+        try:
+            file_obj = open(stage_path, 'wb', buffering=0,
+                            opener=lambda path, _: os.open(path, flags, perms))
+        except OSError as exc:
+            raise SFTPFailure(
+                f'Unable to stage atomic upload for '
+                f'{name.decode("utf-8", "replace")}: {exc}') from exc
+
+        handle = _AtomicUploadHandle(self, name, stage_path, file_obj, owner)
+        self._uploads[name] = handle
+        return handle
+
+    def release(self, name: bytes, handle: _AtomicUploadHandle) -> None:
+        """Release a name reservation and remove an empty staging dir"""
+
+        if self._uploads.get(name) is handle:
+            del self._uploads[name]
+
+        try:
+            os.rmdir(self._staging_dir)
+        except OSError:
+            # The directory still holds staging files for other active
+            # uploads, or removal is not possible on this filesystem.
+            pass
+
+    def abort_for_owner(self, owner: object) -> None:
+        """Abort all uploads still owned by one SFTPServer instance"""
+
+        for handle in list(self._uploads.values()):
+            if handle.owner is owner:
+                handle.abort()
+
+
+_atomic_upload_managers: Dict[bytes, _AtomicUploadManager] = {}
+
+
+def _get_atomic_upload_manager(root: bytes) -> _AtomicUploadManager:
+    """Return the shared atomic upload manager for a canonical root"""
+
+    manager = _atomic_upload_managers.get(root)
+
+    if manager is None:
+        manager = _AtomicUploadManager(root)
+        _atomic_upload_managers[root] = manager
+
+    return manager
+
+
 class SFTPServer:
     """SFTP server
 
@@ -7000,13 +7269,56 @@ class SFTPServer:
        tree. This will also affect path names returned by the
        :meth:`realpath` and :meth:`readlink` methods.
 
+       If `atomic_uploads` is set to `True` (which requires `chroot` to
+       name an existing directory), uploads via SFTP
+       ``open(name, 'wb')`` and plain single-file SCP uploads are staged
+       in a private directory inside the chroot and published with an
+       atomic rename only after the complete transfer has been received
+       and, for SFTP, an explicit CLOSE or, for SCP, the sender's
+       success status. Until publication, readers, attribute queries and
+       directory listings see only the previous version of a file (or
+       report that the file does not exist). Interrupted, cancelled or
+       failed uploads have their staging data discarded and never
+       replace the published file. Uploads to the same name are
+       serialized across all sessions and both protocols sharing the
+       root, with a conflict reported as :exc:`SFTPFailure`. In this
+       mode the root is expected to be a Linux flat directory
+       containing only regular files, names are restricted to a single
+       file name (optionally with a leading ``/``; ``.`` and ``..`` are
+       invalid), and all other SFTP requests which modify files or
+       directories, as well as recursive or attribute-preserving SCP
+       uploads, are rejected with :exc:`SFTPFailure`. When
+       `atomic_uploads` is `False` (the default), the original behavior
+       is preserved.
+
     """
 
     # The default implementation of a number of these methods don't need self
     # pylint: disable=no-self-use
 
     def __init__(self, chan: 'SSHServerChannel',
-                 chroot: Optional[bytes] = None):
+                 chroot: Optional[bytes] = None,
+                 atomic_uploads: bool = False):
+        """Initialize an SFTP server
+
+           :param chan:
+               The SSH server channel this SFTP server is associated with
+           :param chroot: (optional)
+               The local directory to use as the virtual root. Paths
+               requested by clients are mapped beneath this directory.
+               When `atomic_uploads` is enabled, this must be an
+               existing directory.
+           :param atomic_uploads: (optional)
+               Enable atomic staged uploads with last-good-version
+               semantics for the flat chroot directory. Enabling this
+               without an existing `chroot` directory raises
+               :exc:`ValueError`.
+           :type chan: :class:`SSHServerChannel`
+           :type chroot: `bytes`, `str`, or `None`
+           :type atomic_uploads: `bool`
+
+        """
+
         self._chan = chan
 
         self._chroot: Optional[bytes]
@@ -7015,6 +7327,83 @@ class SFTPServer:
             self._chroot = _from_local_path(os.path.realpath(chroot))
         else:
             self._chroot = None
+
+        self._atomic_uploads = bool(atomic_uploads)
+        self._atomic: Optional[_AtomicUploadManager] = None
+
+        if self._atomic_uploads:
+            if not self._chroot or not os.path.isdir(self._chroot):
+                raise ValueError(
+                    'atomic_uploads=True requires chroot to be an '
+                    'existing directory')
+
+            self._atomic = _get_atomic_upload_manager(self._chroot)
+
+    @property
+    def atomic_uploads(self) -> bool:
+        """Whether atomic staged upload mode is enabled"""
+
+        return self._atomic_uploads
+
+    def _atomic_reject(self, operation: str) -> NoReturn:
+        """Raise SFTPFailure for an operation not allowed in atomic mode"""
+
+        raise SFTPFailure(
+            'Atomic upload mode only supports creating or replacing '
+            'single files via SFTP open(name, "wb") or a plain SCP '
+            'single-file upload; ' + operation + ' is not supported')
+
+    def _atomic_open_write(self, path: bytes, pflags: int,
+                            attrs: SFTPAttrs) -> Optional[_AtomicUploadHandle]:
+        """Handle an SFTPv3-style write open in atomic mode
+
+           Returns a staging handle for the supported ``wb`` form, or
+           `None` when the open is read-only and should use the normal
+           path. Any other write open or an invalid target name raises
+           :exc:`SFTPFailure`.
+
+        """
+
+        if not pflags & FXF_WRITE:
+            return None
+
+        name = _atomic_parse_name(path)
+
+        if pflags != _ATOMIC_WB_PFLAGS:
+            self._atomic_reject(
+                f'open with pflags 0x{pflags:02x} (only '
+                'FXF_WRITE|FXF_CREAT|FXF_TRUNC, i.e. open(name, "wb"), '
+                'is allowed)')
+
+        assert self._atomic is not None
+        return self._atomic.acquire(name, attrs, self)
+
+    def _atomic_open56_write(self, path: bytes, desired_access: int,
+                             flags: int,
+                             attrs: SFTPAttrs) -> Optional[_AtomicUploadHandle]:
+        """Handle an SFTPv5/v6 write open in atomic mode
+
+           Accepts the v5/v6 encoding of ``open(name, 'wb')`` and
+           rejects every other write disposition.
+
+        """
+
+        if not desired_access & ACE4_WRITE_DATA:
+            return None
+
+        name = _atomic_parse_name(path)
+
+        disposition = flags & FXF_ACCESS_DISPOSITION
+
+        if (desired_access & (ACE4_READ_DATA | ACE4_APPEND_DATA) or
+                flags & FXF_APPEND_DATA or
+                disposition != FXF_CREATE_TRUNCATE):
+            self._atomic_reject(
+                'open56 with a write access/disposition other than the '
+                'SFTPv5/v6 form of open(name, "wb") is not allowed')
+
+        assert self._atomic is not None
+        return self._atomic.acquire(name, attrs, self)
 
     @property
     def channel(self) -> 'SSHServerChannel':
@@ -7260,6 +7649,12 @@ class SFTPServer:
 
         """
 
+        if self._atomic_uploads:
+            atomic_handle = self._atomic_open_write(path, pflags, attrs)
+
+            if atomic_handle is not None:
+                return atomic_handle
+
         if pflags & FXF_EXCL:
             mode = 'xb'
         elif pflags & FXF_APPEND:
@@ -7359,6 +7754,13 @@ class SFTPServer:
 
         """
 
+        if self._atomic_uploads:
+            atomic_handle = self._atomic_open56_write(
+                path, desired_access, flags, attrs)
+
+            if atomic_handle is not None:
+                return atomic_handle
+
         if desired_access & ACE4_READ_DATA and \
                 desired_access &  ACE4_WRITE_DATA:
             open_flags = os.O_RDWR
@@ -7418,9 +7820,38 @@ class SFTPServer:
 
         """
 
+        if self._atomic_uploads and isinstance(file_obj, _AtomicUploadHandle):
+            if file_obj.is_deferred():
+                # SCP drives commit/abort explicitly after receiving the
+                # sender's final status, and those paths close the
+                # descriptor; leave it open here so commit can fsync.
+                return None
+            else:
+                # Explicit SFTP CLOSE: all writes have succeeded and the
+                # client is done, so publish the staged file atomically.
+                file_obj.commit()
+
+            return None
+
         file_obj = cast(_SFTPFileObj, file_obj)
         file_obj.close()
         return None
+
+    def close_abandoned(self, file_obj: object) -> MaybeAwait[None]:
+        """Close a handle still open when its SFTP session ends
+
+           Ordinary file objects are closed via :meth:`close` as usual.
+           An atomic upload handle left open by a disconnect,
+           cancellation or session teardown is aborted so its staging
+           data is discarded instead of being published.
+
+        """
+
+        if self._atomic_uploads and isinstance(file_obj, _AtomicUploadHandle):
+            file_obj.abort()
+            return None
+
+        return self.close(file_obj)
 
     def read(self, file_obj: object, offset: int, size: int) -> \
             MaybeAwait[bytes]:
@@ -7465,6 +7896,19 @@ class SFTPServer:
            :raises: :exc:`SFTPError` to return an error to the client
 
         """
+
+        if self._atomic_uploads and isinstance(file_obj, _AtomicUploadHandle):
+            try:
+                file_obj.seek(offset)
+                return file_obj.write(data)
+            except Exception:
+                # A failed write means this upload can never produce a
+                # complete new version. For SFTP (where CLOSE commits)
+                # discard the staging immediately; the SCP flow calls
+                # the explicit abort hook after its protocol handshake.
+                if not file_obj.is_deferred():
+                    file_obj.abort()
+                raise
 
         file_obj = cast(_SFTPFileObj, file_obj)
         file_obj.seek(offset)
@@ -7529,6 +7973,9 @@ class SFTPServer:
 
         """
 
+        if self._atomic_uploads:
+            self._atomic_reject('setting file attributes with setstat')
+
         _setstat(_to_local_path(self.map_path(path)), attrs)
 
         return None
@@ -7551,6 +7998,9 @@ class SFTPServer:
 
         """
 
+        if self._atomic_uploads:
+            self._atomic_reject('setting file attributes with lsetstat')
+
         _setstat(_to_local_path(self.map_path(path)), attrs,
                  follow_symlinks=False)
 
@@ -7569,6 +8019,10 @@ class SFTPServer:
            :raises: :exc:`SFTPError` to return an error to the client
 
         """
+
+        if self._atomic_uploads:
+            self._atomic_reject('setting attributes on an open file '
+                                'with fsetstat')
 
         file_obj = cast(_SFTPFileObj, file_obj)
         file_obj.flush()
@@ -7613,11 +8067,18 @@ class SFTPServer:
 
             listdir_result: Sequence[Union[bytes, SFTPName]]
 
-            for name in listdir_result:
-                if isinstance(name, bytes):
-                    yield await self._to_sftpname(path, name)
+            for entry in listdir_result:
+                if isinstance(entry, bytes):
+                    name = await self._to_sftpname(path, entry)
                 else:
-                    yield name
+                    name = entry
+
+                if self._atomic_uploads and \
+                        name.filename == _ATOMIC_STAGING_DIRNAME:
+                    # Never expose the private staging directory
+                    continue
+
+                yield name
         else:
             for name in (b'.', b'..'):
                 yield await self._to_sftpname(path, name)
@@ -7628,6 +8089,11 @@ class SFTPServer:
 
                     if sys.platform == 'win32': # pragma: no cover
                         filename = os.fsencode(filename)
+
+                    if self._atomic_uploads and \
+                            filename == _ATOMIC_STAGING_DIRNAME:
+                        # Never expose the private staging directory
+                        continue
 
                     attrs = SFTPAttrs.from_local(
                         entry.stat(follow_symlinks=False))
@@ -7644,6 +8110,9 @@ class SFTPServer:
            :raises: :exc:`SFTPError` to return an error to the client
 
         """
+
+        if self._atomic_uploads:
+            self._atomic_reject('removing files with remove')
 
         os.remove(_to_local_path(self.map_path(path)))
         return None
@@ -7662,6 +8131,9 @@ class SFTPServer:
 
         """
 
+        if self._atomic_uploads:
+            self._atomic_reject('creating directories with mkdir')
+
         mode = 0o777 if attrs.permissions is None else attrs.permissions
         os.mkdir(_to_local_path(self.map_path(path)), mode)
         return None
@@ -7676,6 +8148,9 @@ class SFTPServer:
            :raises: :exc:`SFTPError` to return an error to the client
 
         """
+
+        if self._atomic_uploads:
+            self._atomic_reject('removing directories with rmdir')
 
         os.rmdir(_to_local_path(self.map_path(path)))
         return None
@@ -7739,6 +8214,9 @@ class SFTPServer:
 
         """
 
+        if self._atomic_uploads:
+            self._atomic_reject('renaming files with rename')
+
         oldpath = _to_local_path(self.map_path(oldpath))
         newpath = _to_local_path(self.map_path(newpath))
 
@@ -7786,6 +8264,9 @@ class SFTPServer:
 
         """
 
+        if self._atomic_uploads:
+            self._atomic_reject('creating symbolic links with symlink')
+
         if posixpath.isabs(oldpath):
             oldpath = self.map_path(oldpath)
         else:
@@ -7817,6 +8298,9 @@ class SFTPServer:
            :raises: :exc:`SFTPError` to return an error to the client
 
         """
+
+        if self._atomic_uploads:
+            self._atomic_reject('creating hard links with link')
 
         oldpath = _to_local_path(self.map_path(oldpath))
         newpath = _to_local_path(self.map_path(newpath))
@@ -7852,6 +8336,9 @@ class SFTPServer:
            :raises: :exc:`SFTPError` to return an error to the client
 
         """
+
+        if self._atomic_uploads:
+            self._atomic_reject('renaming files with posix_rename')
 
         oldpath = _to_local_path(self.map_path(oldpath))
         newpath = _to_local_path(self.map_path(newpath))
@@ -7916,6 +8403,11 @@ class SFTPServer:
 
     def exit(self) -> MaybeAwait[None]:
         """Shut down this SFTP server"""
+
+        if self._atomic is not None:
+            # Safety net for uploads whose session ended without an
+            # explicit commit/abort (e.g. an unexpected task teardown).
+            self._atomic.abort_for_owner(self)
 
         return None
 
@@ -8126,6 +8618,27 @@ class SFTPServerFile:
             await result
 
 
+class _AtomicSCPServerFile(SFTPServerFile):
+    """SCP file wrapper for an atomic staged upload
+
+       The SCP sink calls :meth:`atomic_commit` after receiving the
+       sender's success status, or :meth:`atomic_abort` on any failure
+       or sender error. The inherited :meth:`close` only flushes/release
+       bookkeeping via the server and does not publish.
+
+    """
+
+    async def atomic_commit(self) -> None:
+        """Publish the staged SCP upload"""
+
+        self._file_obj.commit() # type: ignore[attr-defined]
+
+    async def atomic_abort(self) -> None:
+        """Discard the staged SCP upload"""
+
+        self._file_obj.abort() # type: ignore[attr-defined]
+
+
 class SFTPServerFS:
     """A wrapper around SFTPServer used to access its filesystem"""
 
@@ -8206,6 +8719,13 @@ class SFTPServerFS:
 
         if inspect.isawaitable(file_obj):
             file_obj = await cast(Awaitable[object], file_obj)
+
+        if (self._server.atomic_uploads and mode == 'wb' and
+                isinstance(file_obj, _AtomicUploadHandle)):
+            # SCP uploads publish only after the sink receives the
+            # sender's final success status, via the explicit hooks.
+            file_obj.defer_commit()
+            return _AtomicSCPServerFile(self._server, file_obj)
 
         return SFTPServerFile(self._server, file_obj)
 

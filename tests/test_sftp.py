@@ -50,7 +50,7 @@ from asyncssh import SFTPNoMatchingByteRangeLock
 from asyncssh import SFTPAttrs, SFTPVFSAttrs, SFTPName, SFTPServer
 from asyncssh import SEEK_CUR, SEEK_END
 from asyncssh import FXP_INIT, FXP_VERSION, FXP_OPEN, FXP_READ
-from asyncssh import FXP_WRITE, FXP_STATUS, FXP_HANDLE, FXP_DATA
+from asyncssh import FXP_WRITE, FXP_CLOSE, FXP_STATUS, FXP_HANDLE, FXP_DATA
 from asyncssh import FXF_WRITE, FXF_APPEND, FXF_CREAT, FXF_TRUNC
 from asyncssh import FXF_CREATE_NEW, FXF_CREATE_TRUNCATE, FXF_OPEN_EXISTING
 from asyncssh import FXF_OPEN_OR_CREATE, FXF_TRUNCATE_EXISTING
@@ -69,7 +69,7 @@ from asyncssh import FX_OK, scp
 
 from asyncssh.misc import make_sparse_file
 
-from asyncssh.packet import SSHPacket, String, UInt32
+from asyncssh.packet import SSHPacket, String, UInt32, UInt64, Byte
 
 from asyncssh.sftp import SAFE_SFTP_READ_LEN, SAFE_SFTP_WRITE_LEN
 from asyncssh.sftp import LocalFile, SFTPHandler, SFTPLimits, SFTPServerHandler
@@ -5888,3 +5888,711 @@ class _TestSCPErrors(_CheckSCP):
 
         with self.assertRaises(SFTPConnectionLost):
             await scp('src', (self._scp_server, 'unknown'))
+
+
+def _atomic_frame(pkttype, pktid, *payload):
+    """Frame an SFTP v3 packet with a 4-byte length prefix"""
+
+    body = Byte(pkttype) + UInt32(pktid) + b''.join(payload)
+    return UInt32(len(body)) + body
+
+
+async def _atomic_read_frame(reader):
+    """Read one length-prefixed SFTP frame"""
+
+    length = int.from_bytes(await reader.readexactly(4), 'big')
+    return await reader.readexactly(length)
+
+
+class _TestAtomicUploads(_CheckSCP):
+    """Tests for atomic staged uploads shared by SFTP and SCP"""
+
+    @classmethod
+    async def asyncSetUpClass(cls):
+        """Create the flat chroot directory before starting the server"""
+
+        os.mkdir('root')
+        await super().asyncSetUpClass()
+
+    @classmethod
+    async def start_server(cls):
+        """Start the atomic-upload server through the usual sftp_factory
+
+        The factory constructs SFTPServer exactly as documented, with
+        chroot pointing at the flat test directory and atomic_uploads
+        enabled. SCP is enabled alongside it. SFTPv6 is advertised so
+        the open56 path is exercised as well.
+
+        """
+
+        root = os.path.abspath('root')
+
+        def sftp_factory(chan):
+            """Create an atomic-upload SFTP server for this channel"""
+
+            return SFTPServer(chan, chroot=root, atomic_uploads=True)
+
+        return await cls.create_server(sftp_factory=sftp_factory,
+                                       allow_scp=True, sftp_version=6)
+
+    async def _wait_for_fs(self, predicate, timeout=10.0):
+        """Poll the local filesystem until predicate() returns true"""
+
+        deadline = time.monotonic() + timeout
+
+        while time.monotonic() < deadline:
+            if predicate():
+                return True
+
+            await asyncio.sleep(0.02)
+
+        return predicate()
+
+    @staticmethod
+    def _root(name):
+        """Return the on-disk path of a name inside the atomic root"""
+
+        return os.path.join('root', name)
+
+    def test_atomic_uploads_requires_existing_chroot(self):
+        """Enabling atomic uploads without a valid chroot raises ValueError"""
+
+        with self.assertRaises(ValueError):
+            SFTPServer(None, atomic_uploads=True)
+
+        with self.assertRaises(ValueError):
+            SFTPServer(None, chroot='no_such_atomic_root',
+                       atomic_uploads=True)
+
+        try:
+            self._create_file('atomic_not_a_dir')
+
+            with self.assertRaises(ValueError):
+                SFTPServer(None, chroot='atomic_not_a_dir',
+                           atomic_uploads=True)
+
+            # An existing directory is accepted, and the default keeps
+            # the original non-atomic behavior.
+            SFTPServer(None, chroot='root', atomic_uploads=True)
+            SFTPServer(None)
+        finally:
+            remove('atomic_not_a_dir')
+
+    @asynctest
+    async def test_sftp_atomic_put_new_replace_and_slash_form(self):
+        """SFTP open(name, 'wb') publishes only after close; /name is same"""
+
+        payload1 = b'atomic first version data ' * 200
+        payload2 = b'atomic second version data longer ' * 200
+
+        try:
+            async with self.connect() as conn:
+                async with conn.start_sftp_client() as sftp:
+                    async with sftp.open('atomic_put', 'wb') as f:
+                        await f.write(payload1)
+
+                    self.assertEqual(open(self._root('atomic_put'),
+                                           'rb').read(), payload1)
+                    self.assertFalse(
+                        os.path.isdir('root/.asyncssh-atomic-uploads'))
+
+                    # The leading-slash form targets the same file.
+                    async with sftp.open('/atomic_put', 'wb') as f:
+                        await f.write(payload2)
+
+                    self.assertEqual(open(self._root('atomic_put'),
+                                         'rb').read(), payload2)
+
+                    async with sftp.open('atomic_put', 'rb') as f:
+                        self.assertEqual(await f.read(), payload2)
+
+            # After the previous upload ended, the name can be reopened
+            # and replaced again.
+            async with self.connect() as conn:
+                async with conn.start_sftp_client() as sftp:
+                    async with sftp.open('atomic_put', 'wb') as f:
+                        await f.write(b'final version')
+
+            self.assertEqual(open(self._root('atomic_put'), 'rb').read(),
+                             b'final version')
+        finally:
+            remove('root/atomic_put')
+
+    @asynctest
+    async def test_old_read_handle_reads_original_to_eof(self):
+        """A read handle opened before publish keeps the old inode"""
+
+        old_data = b'old-version-data bytes ' * 200
+        new_data = b'new-version-data bytes longer ' * 300
+
+        self._create_file('root/old_handle', old_data)
+
+        try:
+            async with self.connect() as conn:
+                async with conn.start_sftp_client() as sftp:
+                    old_f = await sftp.open('old_handle', 'rb')
+                    self.assertEqual(await old_f.read(16), old_data[:16])
+
+                    async with sftp.open('old_handle', 'wb') as wf:
+                        await wf.write(new_data)
+
+                    # The existing read handle still reaches the end of
+                    # the original version.
+                    self.assertEqual(old_data[16:], await old_f.read())
+                    await old_f.close()
+
+                    async with sftp.open('old_handle', 'rb') as rf:
+                        self.assertEqual(await rf.read(), new_data)
+
+            self.assertEqual(open(self._root('old_handle'), 'rb').read(),
+                             new_data)
+        finally:
+            remove('root/old_handle')
+
+    @asynctest
+    async def test_visibility_before_publication(self):
+        """Stats, listings, reads and SCP downloads see only the old file"""
+
+        old_data = b'original-published-content ' * 50
+        new_held = b'held-new-file-content ' * 100
+        repl_held = b'held-replacement-content ' * 100
+
+        self._create_file('root/visible_old', old_data)
+
+        try:
+            async with self.connect() as conn:
+                async with conn.start_sftp_client() as sftp:
+                    new_wf = await sftp.open('visible_new', 'wb')
+                    await new_wf.write(new_held)
+
+                    old_wf = await sftp.open('visible_old', 'wb')
+                    await old_wf.write(repl_held)
+
+                    # stat/lstat report ENOENT for the new name and the
+                    # old size for the replacement target.
+                    with self.assertRaises(SFTPNoSuchFile):
+                        await sftp.stat('visible_new')
+                    with self.assertRaises(SFTPNoSuchFile):
+                        await sftp.lstat('/visible_new')
+
+                    self.assertEqual((await sftp.stat('/visible_old')).size,
+                                     len(old_data))
+                    self.assertEqual((await sftp.lstat('visible_old')).size,
+                                     len(old_data))
+
+                    # Directory listing hides the unpublished name and the
+                    # staging directory and reports the original size.
+                    entries = {name.filename: name.attrs
+                               async for name in sftp.scandir(b'/')}
+
+                    self.assertIn(b'visible_old', entries)
+                    self.assertNotIn(b'visible_new', entries)
+                    self.assertNotIn(b'.asyncssh-atomic-uploads', entries)
+                    self.assertEqual(entries[b'visible_old'].size,
+                                     len(old_data))
+
+                    # The staging area actually holds the two staged files
+                    # in a private directory, separate from the root.
+                    stage_files = os.listdir(
+                        'root/.asyncssh-atomic-uploads')
+                    self.assertEqual(len(stage_files), 2)
+
+                    # A fresh read open sees the original (or ENOENT).
+                    with self.assertRaises(SFTPNoSuchFile):
+                        await sftp.open('visible_new', 'rb')
+
+                    rf = await sftp.open('visible_old', 'rb')
+                    self.assertEqual(await rf.read(), old_data)
+                    await rf.close()
+
+                    # SCP download of the existing target gets the old
+                    # version; the not-yet-published name fails.
+                    await scp((self._scp_server, 'visible_old'),
+                              'dl_visible_old')
+                    self._check_file('root/visible_old', 'dl_visible_old')
+                    remove('dl_visible_old')
+
+                    with self.assertRaises(SFTPFailure):
+                        await scp((self._scp_server, 'visible_new'),
+                                  'dl_visible_new')
+                    remove('dl_visible_new')
+
+                    # Publish both held uploads.
+                    await new_wf.close()
+                    await old_wf.close()
+
+                    self.assertEqual(open(self._root('visible_new'),
+                                          'rb').read(), new_held)
+                    self.assertEqual(open(self._root('visible_old'),
+                                          'rb').read(), repl_held)
+
+                    # SCP download now sees the new version.
+                    await scp((self._scp_server, 'visible_old'),
+                              'dl_after_publish')
+                    self._check_file('root/visible_old',
+                                     'dl_after_publish')
+                    remove('dl_after_publish')
+        finally:
+            remove('root/visible_new root/visible_old '
+                   'dl_visible_old dl_visible_new dl_after_publish')
+
+    @asynctest
+    async def test_name_rules_and_other_sftp_requests_rejected(self):
+        """Only a single name (or /name) with wb upload is accepted"""
+
+        try:
+            async with self.connect() as conn:
+                async with conn.start_sftp_client() as sftp:
+                    # Accepted name forms.
+                    async with sftp.open('grammar_plain', 'wb') as f:
+                        await f.write(b'plain')
+                    async with sftp.open('/grammar_slash', 'wb') as f:
+                        await f.write(b'slash')
+
+                    self.assertTrue(os.path.isfile('root/grammar_plain'))
+                    self.assertTrue(os.path.isfile('root/grammar_slash'))
+
+                    # Bare and leading-slash forms are the same target.
+                    async with sftp.open('/grammar_plain', 'wb') as f:
+                        await f.write(b'replaced')
+                    self.assertEqual(open('root/grammar_plain', 'rb').read(),
+                                     b'replaced')
+
+                    # Invalid target names all fail with SFTPFailure.
+                    for bad in (b'.', b'..', b'', b'dir/name',
+                                b'/dir/name', b'name/', b'//name',
+                                b'./name', b'name/..'):
+                        with self.subTest(bad=bad):
+                            with self.assertRaises(SFTPFailure):
+                                await sftp.open(bad, 'wb')
+
+                    # Non-wb write opens are rejected as modifications.
+                    for mode in ('w+', 'a', 'x'):
+                        with self.subTest(mode=mode):
+                            with self.assertRaises(SFTPFailure):
+                                await sftp.open('grammar_plain', mode)
+
+                    # All other mutating SFTP requests report SFTPFailure.
+                    with self.assertRaises(SFTPFailure):
+                        await sftp.remove('grammar_plain')
+                    with self.assertRaises(SFTPFailure):
+                        await sftp.mkdir('grammar_dir')
+                    with self.assertRaises(SFTPFailure):
+                        await sftp.rmdir('grammar_plain')
+                    with self.assertRaises(SFTPFailure):
+                        await sftp.rename('grammar_plain', 'grammar_renamed')
+                    with self.assertRaises(SFTPFailure):
+                        await sftp.symlink('grammar_plain', 'grammar_link')
+                    with self.assertRaises(SFTPFailure):
+                        await sftp.setstat(
+                            'grammar_plain', SFTPAttrs(permissions=0o600))
+
+                    fh = await sftp.open('grammar_fsetstat', 'wb')
+                    with self.assertRaises(SFTPFailure):
+                        await fh.setstat(SFTPAttrs(permissions=0o600))
+                    await fh.close()
+
+                    # Read-only requests still work.
+                    async with sftp.open('grammar_plain', 'rb') as rf:
+                        self.assertEqual(await rf.read(), b'replaced')
+                    await sftp.stat('grammar_plain')
+                    await sftp.listdir('.')
+        finally:
+            remove('root/grammar_plain root/grammar_slash '
+                   'root/grammar_fsetstat')
+
+    @asynctest
+    async def test_same_name_conflict_within_sftp(self):
+        """A second open of a name held by another upload fails fast"""
+
+        try:
+            async with self.connect() as conn:
+                async with conn.start_sftp_client() as sftp:
+                    holder = await sftp.open('conflict_sftp', 'wb')
+                    await holder.write(b'first upload data')
+
+                    with self.assertRaises(SFTPFailure):
+                        await sftp.open('conflict_sftp', 'wb')
+
+                    # Other names are unaffected.
+                    other = await sftp.open('conflict_other', 'wb')
+                    await other.write(b'other name data')
+                    await other.close()
+
+                    await holder.close()
+
+                    # Once the holder publishes, the name can be replaced.
+                    async with sftp.open('conflict_sftp', 'wb') as f:
+                        await f.write(b'second upload data')
+
+                    self.assertEqual(open('root/conflict_sftp', 'rb').read(),
+                                     b'second upload data')
+                    self.assertEqual(open('root/conflict_other', 'rb').read(),
+                                     b'other name data')
+        finally:
+            remove('root/conflict_sftp root/conflict_other')
+
+    @asynctest
+    async def test_cross_protocol_conflict_sftp_holder_scp_challenger(self):
+        """An SCP upload conflicts with an in-progress SFTP upload"""
+
+        try:
+            self._create_file('cross_scp_src', b'scp challenger data ' * 50)
+
+            async with self.connect() as conn:
+                async with conn.start_sftp_client() as sftp:
+                    holder = await sftp.open('cross_sftp_first', 'wb')
+                    await holder.write(b'sftp holder data ' * 50)
+
+                    with self.assertRaises(SFTPFailure):
+                        await scp('cross_scp_src',
+                                  (self._scp_server, 'cross_sftp_first'))
+
+                    # A different name still transfers over SCP.
+                    await scp('cross_scp_src',
+                              (self._scp_server, 'cross_other'))
+                    self._check_file('cross_scp_src', 'root/cross_other')
+
+                    await holder.close()
+
+            # After the SFTP upload ends, the same name accepts SCP.
+            await scp('cross_scp_src',
+                      (self._scp_server, 'cross_sftp_first'))
+            self._check_file('cross_scp_src', 'root/cross_sftp_first')
+        finally:
+            remove('cross_scp_src root/cross_sftp_first root/cross_other')
+
+    @asynctest
+    async def test_cross_protocol_conflict_scp_holder_sftp_challenger(self):
+        """An SFTP open conflicts with an in-progress raw SCP upload"""
+
+        name = 'cross_scp_first'
+        old_data = b'old before scp hold ' * 100
+        payload = b'scp held payload bytes ' * 100
+
+        self._create_file(f'root/{name}', old_data)
+
+        try:
+            async with self.connect() as conn:
+                writer, reader, _ = await conn.open_session(
+                    f'scp -t {name}', encoding=None)
+
+                # SCP sink initial ready banner.
+                self.assertEqual(await reader.read(1), b'\0')
+
+                writer.write(f'C0644 {len(payload)} {name}\n'.encode('ascii'))
+                await writer.drain()
+
+                # Ack of the C request means the upload reservation is held.
+                self.assertEqual(await reader.read(1), b'\0')
+
+                # Send only part of the declared data and keep the transfer
+                # open while challenging it over SFTP.
+                writer.write(payload[:64])
+                await writer.drain()
+
+                async with self.connect() as conn2:
+                    async with conn2.start_sftp_client() as sftp:
+                        with self.assertRaises(SFTPFailure):
+                            await sftp.open(name, 'wb')
+
+                        # The held SCP upload has not published anything.
+                        self.assertEqual((await sftp.stat(name)).size,
+                                         len(old_data))
+
+                # Finish the SCP transfer: remaining bytes, then the
+                # sender's success status.
+                writer.write(payload[64:])
+                await writer.drain()
+                writer.write(b'\0')
+                await writer.drain()
+
+                # The receiver publishes and replies OK only after the
+                # sender's success status was received.
+                self.assertEqual(await reader.read(1), b'\0')
+                writer.close()
+
+            self.assertEqual(open(f'root/{name}', 'rb').read(), payload)
+            self.assertFalse(
+                os.path.isdir('root/.asyncssh-atomic-uploads'))
+        finally:
+            remove(f'root/{name}')
+
+    @asynctest
+    async def test_scp_plain_upload_new_replace_and_slash(self):
+        """Plain single-file SCP uploads create and replace atomically"""
+
+        try:
+            self._create_file('scp_src_new', b'scp new content ' * 1000)
+            await scp('scp_src_new', (self._scp_server, 'scp_dst_new'))
+            self._check_file('scp_src_new', 'root/scp_dst_new')
+
+            self._create_file('scp_src_slash', b'scp slash content ' * 100)
+            await scp('scp_src_slash',
+                      (self._scp_server, '/scp_dst_slash'))
+            self._check_file('scp_src_slash', 'root/scp_dst_slash')
+
+            self._create_file('root/scp_replace', b'old scp version ' * 10)
+            self._create_file('scp_src_replace', b'new scp version ' * 100)
+            await scp('scp_src_replace',
+                      (self._scp_server, 'scp_replace'))
+            self._check_file('scp_src_replace', 'root/scp_replace')
+
+            # A nested SCP target name is rejected by the same grammar.
+            self._create_file('scp_src_nested', b'nested')
+            with self.assertRaises(SFTPFailure):
+                await scp('scp_src_nested',
+                          (self._scp_server, 'subdir/scp_nested'))
+        finally:
+            remove('scp_src_new root/scp_dst_new '
+                   'scp_src_slash root/scp_dst_slash '
+                   'scp_src_replace root/scp_replace '
+                   'scp_src_nested root/subdir/scp_nested')
+
+    @asynctest
+    async def test_scp_recursive_and_preserve_uploads_rejected(self):
+        """SCP -r and -p uploads must fail with SFTPFailure and publish nothing"""
+
+        try:
+            os.mkdir('scp_dir_src')
+            self._create_file('scp_dir_src/file1', b'directory payload')
+            self._create_file('scp_preserve_src', utime=(1, 2))
+
+            with self.assertRaises(SFTPFailure):
+                await scp('scp_dir_src',
+                          (self._scp_server, 'scp_dir_dst'), recurse=True)
+
+            with self.assertRaises(SFTPFailure):
+                await scp('scp_preserve_src',
+                          (self._scp_server, 'scp_preserve_dst'),
+                          preserve=True)
+
+            self.assertFalse(os.path.exists('root/scp_dir_dst'))
+            self.assertFalse(os.path.exists('root/scp_preserve_dst'))
+            self.assertFalse(
+                os.path.isdir('root/.asyncssh-atomic-uploads'))
+
+            # Plain uploads to the same root still work afterwards.
+            self._create_file('scp_after_reject', b'after rejection')
+            await scp('scp_after_reject',
+                      (self._scp_server, 'scp_after_reject'))
+            self._check_file('scp_after_reject', 'root/scp_after_reject')
+        finally:
+            remove('scp_dir_src scp_dir_dst root/scp_dir_dst '
+                   'scp_preserve_src scp_preserve_dst '
+                   'root/scp_preserve_dst scp_after_reject '
+                   'root/scp_after_reject')
+
+    @asynctest
+    async def test_scp_cancel_discards_staging(self):
+        """Cancelling an SCP upload mid-transfer leaves the last version"""
+
+        name = 'scp_cancel_dst'
+
+        def _cancel(_srcpath, _dstpath, _bytes_copied, _total_bytes):
+            """Cancel the transfer once progress is reported"""
+
+            task.cancel()
+
+        try:
+            self._create_file('scp_cancel_src', 1024 * 8192 * 'a')
+
+            coro = scp('scp_cancel_src', (self._scp_server, name),
+                       block_size=8192, progress_handler=_cancel)
+            task = asyncio.create_task(coro)
+
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
+            cleaned = await self._wait_for_fs(
+                lambda: not os.path.exists(self._root(name)) and
+                        not os.path.isdir('root/.asyncssh-atomic-uploads'))
+            self.assertTrue(cleaned)
+
+            # The name is usable again after the aborted transfer.
+            self._create_file('scp_cancel_retry', b'retry payload')
+            await scp('scp_cancel_retry', (self._scp_server, name))
+            self._check_file('scp_cancel_retry', self._root(name))
+        finally:
+            remove('scp_cancel_src scp_cancel_retry root/scp_cancel_dst')
+
+    @asynctest
+    async def test_disconnect_before_close_discards_staging(self):
+        """Dropping the SFTP connection mid-upload aborts the staging file"""
+
+        name = 'discard_on_disconnect'
+
+        try:
+            conn = await self.connect()
+
+            try:
+                sftp = await conn.start_sftp_client()
+                f = await sftp.open(name, 'wb')
+                await f.write(b'partial upload data ' * 100)
+
+                # Abandon the handle without CLOSE and drop the connection.
+                conn.close()
+                await conn.wait_closed()
+            finally:
+                # The connection object was obtained directly from the
+                # connect() context-manager wrapper; ensure it is closed.
+                conn.close()
+
+            cleaned = await self._wait_for_fs(
+                lambda: not os.path.exists(self._root(name)) and
+                        not os.path.isdir('root/.asyncssh-atomic-uploads'))
+            self.assertTrue(cleaned)
+            self.assertNotIn(name, os.listdir('root'))
+        finally:
+            remove(f'root/{name}')
+
+    @asynctest
+    async def test_write_failure_discards_staging(self):
+        """A write error aborts the upload and frees the name"""
+
+        name = 'write_failure'
+
+        try:
+            async with self.connect() as conn:
+                async with conn.start_sftp_client() as sftp:
+                    with patch('asyncssh.sftp._AtomicUploadHandle.write',
+                               side_effect=OSError(errno.ENOSPC,
+                                                   'no space left')):
+                        with self.assertRaises(SFTPError):
+                            async with sftp.open(name, 'wb') as f:
+                                await f.write(b'data that fails ' * 100)
+
+                    self.assertFalse(os.path.exists(self._root(name)))
+                    self.assertFalse(
+                        os.path.isdir('root/.asyncssh-atomic-uploads'))
+
+                    async with sftp.open(name, 'wb') as f:
+                        await f.write(b'recovered upload')
+
+                self.assertEqual(open(self._root(name), 'rb').read(),
+                                 b'recovered upload')
+        finally:
+            remove(f'root/{name}')
+
+    @asynctest
+    async def test_commit_failure_reports_sftp_failure_and_keeps_old(self):
+        """A failed publish on CLOSE returns SFTPFailure and keeps old file"""
+
+        name = 'commit_failure'
+        old_data = b'old committed version data ' * 100
+        new_data = b'new version that cannot be published ' * 100
+
+        self._create_file(f'root/{name}', old_data)
+
+        try:
+            async with self.connect() as conn:
+                async with conn.start_sftp_client() as sftp:
+                    with patch('asyncssh.sftp.os.replace',
+                               side_effect=OSError(errno.EACCES,
+                                                   'permission denied')):
+                        with self.assertRaises(SFTPFailure):
+                            async with sftp.open(name, 'wb') as f:
+                                await f.write(new_data)
+
+                    self.assertEqual(open(self._root(name), 'rb').read(),
+                                     old_data)
+                    self.assertFalse(
+                        os.path.isdir('root/.asyncssh-atomic-uploads'))
+
+                    with patch('asyncssh.sftp.os.replace',
+                               side_effect=OSError(errno.EIO, 'io error')):
+                        with self.assertRaises(SFTPFailure):
+                            async with sftp.open(name, 'wb') as f:
+                                await f.write(new_data)
+
+                    self.assertEqual(open(self._root(name), 'rb').read(),
+                                     old_data)
+
+                    async with sftp.open(name, 'wb') as f:
+                        await f.write(new_data)
+
+                self.assertEqual(open(self._root(name), 'rb').read(),
+                                 new_data)
+        finally:
+            remove(f'root/{name}')
+
+    @asynctest
+    async def test_close_reply_lost_after_publish_is_not_rolled_back(self):
+        """The file is committed before the CLOSE reply; losing it is fine"""
+
+        name = 'lost_close_reply'
+        data = b'published before the reply was lost ' * 100
+
+        try:
+            async with self.connect() as conn:
+                writer, reader, _ = await conn.open_session(
+                    subsystem='sftp', encoding=None)
+
+                # SFTPv3 init/version exchange. Unlike other requests,
+                # the INIT message has no packet id.
+                init_body = Byte(FXP_INIT) + UInt32(3)
+                writer.write(UInt32(len(init_body)) + init_body)
+                await writer.drain()
+                await _atomic_read_frame(reader)
+
+                # OPEN with pflags for open(name, 'wb').
+                writer.write(_atomic_frame(
+                    FXP_OPEN, 1, String(name.encode('ascii')),
+                    UInt32(FXF_WRITE | FXF_CREAT | FXF_TRUNC),
+                    SFTPAttrs().encode(3)))
+                await writer.drain()
+
+                open_pkt = SSHPacket(await _atomic_read_frame(reader))
+                self.assertEqual(open_pkt.get_byte(), FXP_HANDLE)
+                open_pkt.get_uint32()
+                handle = open_pkt.get_string()
+
+                # WRITE followed by CLOSE without reading either reply.
+                writer.write(_atomic_frame(FXP_WRITE, 2, String(handle),
+                                           UInt64(0), String(data)))
+                writer.write(_atomic_frame(FXP_CLOSE, 3, String(handle)))
+                await writer.drain()
+                await asyncio.sleep(0.05)
+
+                # Drop the connection before the CLOSE status is read.
+                conn.close()
+                await conn.wait_closed()
+
+            published = await self._wait_for_fs(
+                lambda: os.path.isfile(self._root(name)))
+            self.assertTrue(published)
+            self.assertEqual(open(self._root(name), 'rb').read(), data)
+            self.assertFalse(
+                os.path.isdir('root/.asyncssh-atomic-uploads'))
+        finally:
+            remove(f'root/{name}')
+
+    @asynctest
+    async def test_sftp_v6_atomic_open56(self):
+        """The SFTPv5/v6 open56 encoding of wb is supported and enforced"""
+
+        name = 'v6_atomic'
+        data = b'v6 atomic upload payload ' * 100
+
+        try:
+            async with self.connect() as conn:
+                async with conn.start_sftp_client(sftp_version=6) as sftp:
+                    self.assertEqual(sftp.version, 6)
+
+                    async with sftp.open(name, 'wb') as f:
+                        await f.write(data)
+
+                    self.assertEqual(open(self._root(name), 'rb').read(),
+                                     data)
+
+                    # v5/v6 non-wb dispositions are rejected.
+                    with self.assertRaises(SFTPFailure):
+                        await sftp.open(name, 'w+')
+                    with self.assertRaises(SFTPFailure):
+                        await sftp.open(name, 'x')
+
+                    # Reads still work over v6.
+                    async with sftp.open(name, 'rb') as rf:
+                        self.assertEqual(await rf.read(), data)
+        finally:
+            remove(f'root/{name}')

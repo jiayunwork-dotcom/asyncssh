@@ -644,6 +644,22 @@ class _SCPSink(_SCPHandler):
 
         remote_exc = await self.await_response()
 
+        # Atomic upload files provide explicit commit/abort hooks so the
+        # staged content is published only after all declared bytes were
+        # received and the sender reported success. Ordinary files do
+        # not provide these hooks and keep the original close semantics.
+        atomic_commit = getattr(file_obj, 'atomic_commit', None)
+        atomic_abort = getattr(file_obj, 'atomic_abort', None)
+
+        if remote_exc is not None or local_exc is not None:
+            if atomic_abort is not None:
+                await atomic_abort()
+        elif atomic_commit is not None:
+            try:
+                await atomic_commit()
+            except (OSError, SFTPError) as exc:
+                local_exc = exc
+
         if local_exc:
             self.send_error(local_exc)
             setattr(local_exc, 'suppress_send',True)
@@ -1099,6 +1115,26 @@ async def _scp_handler(sftp_server: MaybeAwait[SFTPServer],
         sftp_server = await sftp_server
 
     sftp_server: SFTPServer
+
+    if not args.source and sftp_server.atomic_uploads and \
+            (args.recurse or args.preserve):
+        # Atomic upload mode only supports a plain single-file upload.
+        # Reject recursive and attribute-preserving uploads before the
+        # SCP file handshake so the sender receives an SCP error which
+        # the client reports as SFTPFailure.
+        reason = ('Atomic upload mode only supports plain single-file '
+                  'SCP uploads')
+
+        writer.write(b'\x01scp: ' + reason.encode('utf-8') + b'\n')
+        await writer.drain()
+        cast('SSHServerChannel', writer.channel).exit(1)
+
+        result = sftp_server.exit()
+
+        if inspect.isawaitable(result):
+            await result
+
+        return
 
     fs = SFTPServerFS(sftp_server)
 
