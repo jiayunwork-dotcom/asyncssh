@@ -94,7 +94,7 @@ from .kex import expand_kex_algs, get_kex
 from .keysign import KeySignPath, SSHKeySignKeyPair
 from .keysign import find_keysign, get_keysign_keys
 
-from .known_hosts import KnownHostsArg, match_known_hosts
+from .known_hosts import KnownHostsArg, SSHLiveHostPolicy, match_known_hosts
 
 from .listener import ListenKey, SSHListener
 from .listener import SSHTCPClientListener, SSHUNIXClientListener
@@ -919,6 +919,16 @@ class SSHConnection(SSHPacketHandler, asyncio.Protocol):
         self._trusted_ca_keys: Optional[Set[SSHKey]] = set()
         self._revoked_host_keys: Set[SSHKey] = set()
 
+        # Live host policy state. This is only ever enabled on client
+        # connections, but is initialized here because the generic
+        # channel machinery on both client and server connections looks
+        # these values up. -1 means the authenticated key has never lost
+        # trust; the policy itself stays None unless enabled.
+        self._live_host_policy: Optional[SSHLiveHostPolicy] = None
+        self._live_host_policy_lock = asyncio.Lock()
+        self._host_key_generation = 0
+        self._host_key_untrusted_generation = -1
+
         self._x509_trusted_certs = options.x509_trusted_certs
         self._x509_trusted_cert_paths = options.x509_trusted_cert_paths
         self._x509_revoked_certs: Set[SSHX509Certificate] = set()
@@ -1457,6 +1467,39 @@ class SSHConnection(SSHPacketHandler, asyncio.Protocol):
         """Remove the channel with the specified channel number"""
 
         del self._channels[recv_chan]
+
+    def get_live_host_key_generation(self) -> Optional[int]:
+        """Return the current host key trust rule generation
+
+           On connections without a live host policy this returns `None`,
+           which causes the live policy checks below to be skipped.
+
+        """
+
+        if self._live_host_policy is not None:
+            return self._host_key_generation
+        else:
+            return None
+
+    def check_live_channel_request(self) -> None:
+        """Check that new channels may be opened under the host policy
+
+           Server connections and clients without a live host policy
+           always allow new channels. Client connections with a live
+           host policy override this.
+
+        """
+
+    def check_live_channel_open(self, chan: 'SSHChannel[AnyStr]') -> bool:
+        """Check a pending channel open against the current host policy
+
+           Returns whether the channel may be handed to the caller. The
+           default implementation allows the open; client connections
+           with a live host policy override this to enforce trust.
+
+        """
+
+        return True
 
     def get_gss_context(self) -> GSSBase:
         """Return the GSS context associated with this connection"""
@@ -2461,6 +2504,22 @@ class SSHConnection(SSHPacketHandler, asyncio.Protocol):
             self._can_recv_ext_info = True
         else:
             raise ProtocolError('New keys not negotiated')
+
+        if self.is_client() and self._live_host_policy is not None:
+            # Both the initial key exchange and every re-exchange must
+            # finish with the host key authenticated by this exchange
+            # still trusted under the rules currently in effect.
+            host_key = self._server_host_key
+
+            if host_key is None or not self._live_key_is_trusted(host_key):
+                host = self._host
+
+                if self._host_key_alias:
+                    host += f' with alias {self._host_key_alias}'
+
+                raise HostKeyNotVerifiable(
+                    f'Host key is no longer trusted by current known '
+                    f'hosts rules for host {host}') from None
 
         self.logger.debug1('Completed key exchange')
 
@@ -3479,6 +3538,16 @@ class SSHClientConnection(SSHConnection):
             self._trusted_host_keys = None
             self._trusted_ca_keys = None
         else:
+            if self._options.live_host_policy:
+                # Parse the initial rules with the strict live host
+                # policy parser and then match them through the regular
+                # known_hosts machinery below so host key algorithm
+                # selection and key sets are populated as usual.
+                self._live_host_policy = \
+                    SSHLiveHostPolicy(cast(Union[str, bytes],
+                                           self._known_hosts))
+                self._known_hosts = self._live_host_policy.known_hosts
+
             if not self._known_hosts:
                 default_known_hosts = Path('~', '.ssh',
                                            'known_hosts').expanduser()
@@ -3571,23 +3640,148 @@ class SSHClientConnection(SSHConnection):
 
         return keypair.sig_algorithms[-1] in self._sig_algs
 
+    def _host_key_match_name(self) -> Tuple[str, str, Optional[int]]:
+        """Return the host, address, and port used in host key matching"""
+
+        return (self._host_key_alias or self._host, self._peer_addr,
+                self._port if self._port != DEFAULT_PORT else None)
+
+    def _live_key_is_trusted(self, key: SSHKey) -> bool:
+        """Check a host key against the current live host policy"""
+
+        assert self._live_host_policy is not None
+
+        host, addr, port = self._host_key_match_name()
+        return self._live_host_policy.key_is_trusted(host, addr, port, key)
+
+    def _note_live_host_key_untrusted(self) -> None:
+        """Record that the authenticated host key is currently untrusted"""
+
+        self._host_key_untrusted_generation = self._host_key_generation
+
     def validate_server_host_key(self, key_data: bytes) -> SSHKey:
         """Validate and return the server's host key"""
+
+        host = self._host
+
+        if self._host_key_alias:
+            host += f' with alias {self._host_key_alias}'
+
+        if self._live_host_policy is not None:
+            # In live mode only plain public key records are allowed.
+            # Host certificates and validation callbacks can never grant
+            # trust here.
+            try:
+                decode_ssh_certificate(key_data)
+            except KeyImportError:
+                pass
+            else:
+                raise HostKeyNotVerifiable(
+                    f'Host certificates are not allowed when live host '
+                    f'policy is enabled for host {host}') from None
 
         try:
             host_key = self._validate_host_key(
                 self._host_key_alias or self._host,
                 self._peer_addr, self._port, key_data)
         except ValueError as exc:
-            host = self._host
-
-            if self._host_key_alias:
-                host += f' with alias {self._host_key_alias}'
-
             raise HostKeyNotVerifiable(f'{exc} for host {host}') from None
+
+        if self._live_host_policy is not None and \
+                not self._live_key_is_trusted(host_key):
+            raise HostKeyNotVerifiable(
+                f'Host key is not trusted by current known hosts '
+                f'rules for host {host}') from None
 
         self._server_host_key = host_key
         return host_key
+
+    async def replace_known_hosts(self, data: Union[str, bytes]) -> None:
+        """Replace the known hosts rules on a live host policy connection
+
+           This coroutine atomically replaces the full set of trusted and
+           revoked host key rules used by this connection. The new rules
+           take effect immediately, without waiting for any response from
+           the server. Existing open channels are left untouched; the new
+           rules apply to later key exchanges and to new channel open
+           requests.
+
+           The data must be UTF-8 text (``str`` or ``bytes``) containing
+           only comments, blank lines, plain public key entries, and
+           ``@revoked`` entries. Certificates, certificate authority
+           entries, X.509 subject names, callbacks, and unparseable or
+           otherwise invalid entries raise :exc:`ValueError` and leave
+           the previously active rules in effect.
+
+           :param data:
+               The new known hosts rules in OpenSSH known_hosts format
+           :type data: `str` or `bytes`
+
+           :raises: :exc:`ValueError` if live host policy mode is not
+                    enabled, the connection isn't established or has been
+                    closed, or the data provided is invalid
+
+        """
+
+        if self._live_host_policy is None:
+            raise ValueError(
+                'replace_known_hosts requires live_host_policy to be '
+                'enabled when the connection was opened')
+
+        if not self._transport or self.is_closed():
+            raise ValueError(
+                'replace_known_hosts called on a closed connection')
+
+        # Parse fully before acquiring the lock or touching any state so
+        # that invalid data never partially replaces the active rules.
+        new_policy = SSHLiveHostPolicy(data)
+
+        async with self._live_host_policy_lock:
+            self._live_host_policy = new_policy
+            self._host_key_generation += 1
+
+            authenticated_key = self._server_host_key
+
+            if authenticated_key is not None and \
+                    not self._live_key_is_trusted(authenticated_key):
+                self._note_live_host_key_untrusted()
+
+    def check_live_channel_request(self) -> None:
+        """Reject new channel requests unless the host key is trusted"""
+
+        if self._live_host_policy is not None:
+            host_key = self._server_host_key
+
+            if host_key is None or not self._live_key_is_trusted(host_key):
+                raise ChannelOpenError(
+                    OPEN_CONNECT_FAILED,
+                    'Server host key is not trusted by current known '
+                    'hosts rules')
+
+    def check_live_channel_open(self, chan: 'SSHChannel[AnyStr]') -> bool:
+        """Check a pending channel open against host key trust history"""
+
+        if self._live_host_policy is None:
+            return True
+
+        host_key = self._server_host_key
+
+        if host_key is None:
+            return False
+
+        # The host key must be trusted now and must never have lost
+        # trust in any rule generation that was in effect while the
+        # channel open was outstanding. Regaining trust later can not
+        # rescue a request whose confirmation arrived too late.
+        if not self._live_key_is_trusted(host_key):
+            return False
+
+        request_generation = chan._open_host_key_generation
+
+        if request_generation is None:
+            return False
+
+        return self._host_key_untrusted_generation < request_generation
 
     def get_server_host_key(self) -> Optional[SSHKey]:
         """Return the server host key used in the key exchange
@@ -7545,6 +7739,18 @@ class SSHClientConnectionOptions(SSHConnectionOptions):
        :param host_key_alias: (optional)
            An alias to use instead of the real host name when looking up a host
            key in known_hosts and when validating host certificates.
+       :param live_host_policy: (optional)
+           Whether to keep evaluating the server host key against the
+           known_hosts data throughout the life of the connection. When
+           enabled, the set of trusted and revoked host keys can be
+           replaced atomically while the connection is open by calling
+           :meth:`replace_known_hosts` on the returned
+           :class:`SSHClientConnection`. Host key validation callbacks
+           and host certificates are not allowed in this mode, and the
+           initial `known_hosts` data must be provided as UTF-8 text
+           containing only plain public key and `@revoked` entries. By
+           default, host key trust is evaluated only once, during the
+           initial key exchange.
        :param server_host_key_algs: (optional)
            A list of server host key algorithms to use instead of the
            default of those present in known_hosts when performing the SSH
@@ -7952,6 +8158,7 @@ class SSHClientConnectionOptions(SSHConnectionOptions):
        :type client_factory: `callable` returning :class:`SSHClient`
        :type proxy_command: `str` or `list` of `str`
        :type known_hosts: *see* :ref:`SpecifyingKnownHosts`
+       :type live_host_policy: `bool`
        :type host_key_alias: `str`
        :type server_host_key_algs: `str` or `list` of `str`
        :type server_host_keys_handler: `callable` or coroutine
@@ -8032,6 +8239,7 @@ class SSHClientConnectionOptions(SSHConnectionOptions):
     client_factory: _ClientFactory
     client_version: bytes
     known_hosts: KnownHostsArg
+    live_host_policy: bool
     host_key_alias: Optional[str]
     server_host_key_algs: Union[str, Sequence[str]]
     server_host_keys_handler: _ServerHostKeysHandler
@@ -8108,6 +8316,7 @@ class SSHClientConnectionOptions(SSHConnectionOptions):
                 keepalive_interval: DefTuple[Union[float, str]] = (),
                 keepalive_count_max: DefTuple[int] = (),
                 known_hosts: KnownHostsArg = (),
+                live_host_policy: DefTuple[bool] = (),
                 host_key_alias: DefTuple[Optional[str]] = (),
                 server_host_key_algs: _AlgsArg = (),
                 server_host_keys_handler: _ServerHostKeysHandler = None,
@@ -8221,6 +8430,18 @@ class SSHClientConnectionOptions(SSHConnectionOptions):
             else:
                 self.known_hosts = list(user_known_hosts) + \
                     cast(List[str], config.get('GlobalKnownHostsFile', []))
+
+        self.live_host_policy = \
+            cast(bool, False if live_host_policy == () else live_host_policy)
+
+        if self.live_host_policy:
+            if not isinstance(self.known_hosts, (str, bytes)):
+                raise ValueError('known_hosts must be UTF-8 text when '
+                                 'live_host_policy is enabled')
+
+            # Parse the initial rules strictly, raising ValueError for
+            # anything other than plain public key and @revoked entries.
+            SSHLiveHostPolicy(self.known_hosts)
 
         self.host_key_alias = \
             cast(Optional[str], host_key_alias if host_key_alias != () else

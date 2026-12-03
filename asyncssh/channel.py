@@ -142,6 +142,11 @@ class SSHChannel(Generic[AnyStr], SSHPacketHandler):
         self._open_waiter: Optional[asyncio.Future[SSHPacket]] = None
         self._request_waiters: List[asyncio.Future[bool]] = []
 
+        # On live host policy connections, the host key trust rule
+        # generation that had to remain trusted from the time a channel
+        # open request was sent until its confirmation arrived.
+        self._open_host_key_generation: Optional[int] = None
+
         self._close_event = asyncio.Event()
 
         self._recv_chan: Optional[int] = conn.add_channel(self)
@@ -523,6 +528,32 @@ class SSHChannel(Generic[AnyStr], SSHPacketHandler):
         if not self._open_waiter:
             raise ProtocolError('Channel not being opened')
 
+        assert self._conn is not None
+
+        if not self._conn.check_live_channel_open(self):
+            # The host key was untrusted at some point between sending
+            # the open request and receiving this confirmation, or is no
+            # longer trusted. Never hand the channel to the caller;
+            # acknowledge the peer's channel with a close and clean up.
+            self._send_chan = send_chan
+            self._send_window = send_window
+            self._send_pktsize = send_pktsize
+
+            self.logger.debug2('  Discarding open confirmation for channel '
+                               'whose host key lost trust')
+
+            if not self._open_waiter.cancelled(): # pragma: no branch
+                self._open_waiter.set_exception(
+                    ChannelOpenError(OPEN_CONNECT_FAILED,
+                                     'Server host key is not trusted'))
+
+            self._open_waiter = None
+
+            # Tell the peer the channel is closed and remove it.
+            self.abort()
+            self._loop.call_soon(self._cleanup)
+            return
+
         self._send_chan = send_chan
         self._send_window = send_window
         self._send_pktsize = send_pktsize
@@ -701,12 +732,20 @@ class SSHChannel(Generic[AnyStr], SSHPacketHandler):
         if self._send_state != 'closed':
             raise OSError('Channel already open')
 
+        assert self._conn is not None
+
+        # On live host policy connections the authenticated host key
+        # must be trusted before a new channel may be requested.
+        self._conn.check_live_channel_request()
+
+        self._open_host_key_generation = \
+            self._conn.get_live_host_key_generation()
+
         self._open_waiter = self._loop.create_future()
 
         self.logger.debug2('  Initial recv window %d, packet size %d',
                            self._recv_window, self._recv_pktsize)
 
-        assert self._conn is not None
         assert self._recv_chan is not None
 
         self._conn.send_packet(MSG_CHANNEL_OPEN, String(chantype),

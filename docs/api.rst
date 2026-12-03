@@ -291,6 +291,7 @@ Connection Classes
    .. automethod:: set_extra_info
    .. automethod:: set_keepalive
    .. automethod:: get_server_host_key
+   .. automethod:: replace_known_hosts
    .. automethod:: send_debug
    .. automethod:: is_closed
    =================================== =
@@ -1861,6 +1862,57 @@ Known hosts classes/functions
 .. autofunction:: import_known_hosts
 .. autofunction:: read_known_hosts
 .. autofunction:: match_known_hosts
+
+.. index:: Live host policy
+.. _LiveHostPolicy:
+
+Live host policy
+----------------
+
+By default, the server's host key is only checked against the
+``known_hosts`` data while the initial key exchange is being set up.
+After that, the trusted and revoked keys are fixed for the life of the
+connection.
+
+Applications that share a long-lived connection across multiple tasks
+and need to react to a host key being revoked can enable a *live host
+policy* by passing ``live_host_policy=True`` to :func:`create_connection`
+(and the other connection-opening functions). In this mode:
+
+  * the ``known_hosts`` argument must be UTF-8 text (``str`` or
+    ``bytes``) containing only comments, blank lines, plain public key
+    entries, and ``@revoked`` entries -- certificates, certificate
+    authority entries, X.509 subject names, and host key validation
+    callbacks are not allowed and can never grant trust;
+  * when the same key matches both a trusted and a ``@revoked`` entry,
+    revocation always takes precedence;
+  * the rules can be replaced atomically at any time by calling
+    :meth:`replace_known_hosts() <SSHClientConnection.replace_known_hosts>`
+    on the open connection; the new rules take effect immediately,
+    without waiting for the server, and invalid data raises
+    :exc:`ValueError` while leaving the previous rules in place;
+  * every key exchange, including re-exchanges, is only allowed to
+    complete if the host key it authenticated is still trusted by the
+    rules currently in effect -- otherwise the connection ends with
+    :exc:`HostKeyNotVerifiable`;
+  * new channel open requests (``create_session``, ``open_connection``
+    and the other channel-opening methods) are evaluated against the
+    host key authenticated by the most recent key exchange and fail
+    with :exc:`ChannelOpenError` if that key is untrusted when the
+    request starts or loses trust at any point before the channel is
+    handed over; restoring trust later does not rescue such a request,
+    and the late confirmation tears the corresponding channel down;
+  * replacing the rules never closes channels that were already handed
+    to the caller, and new requests are allowed again once trust is
+    restored.
+
+The policy itself is represented by the :class:`SSHLiveHostPolicy`
+class, which parses the restricted known_hosts text and answers trust
+queries.
+
+.. autoclass:: SSHLiveHostPolicy()
+
+   .. automethod:: key_is_trusted
 
 .. index:: Authorized keys
 .. _AuthorizedKeys:

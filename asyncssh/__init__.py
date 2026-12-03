@@ -51,7 +51,7 @@ from .connection import get_server_auth_methods, run_client, run_server
 
 from .editor import SSHLineEditorChannel
 
-from .known_hosts import SSHKnownHosts
+from .known_hosts import SSHKnownHosts, SSHLiveHostPolicy
 from .known_hosts import import_known_hosts, read_known_hosts
 from .known_hosts import match_known_hosts
 
@@ -148,6 +148,7 @@ __all__ = [
     'SSHClientChannel', 'SSHClientConnection', 'SSHClientConnectionOptions',
     'SSHClientProcess', 'SSHClientSession', 'SSHCompletedProcess',
     'SSHForwarder', 'SSHKey', 'SSHKeyPair', 'SSHKnownHosts',
+    'SSHLiveHostPolicy',
     'SSHLineEditorChannel', 'SSHListener', 'SSHReader', 'SSHServer',
     'SSHServerChannel', 'SSHServerConnection',
     'SSHServerConnectionOptions', 'SSHServerProcess',

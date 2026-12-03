@@ -6,6 +6,15 @@ Change Log
 Release 2.22.0 (21 Dec 2025)
 ----------------------------
 
+* Added support for a live host policy, enabled by passing
+  `live_host_policy=True` when opening a client connection. In this
+  mode, the server host key is re-checked against the current
+  known_hosts rules on every key exchange and before new channels are
+  opened, and the full set of rules can be replaced atomically on an
+  open connection with the new `replace_known_hosts` coroutine. The
+  rules are restricted to plain public key and `@revoked` entries,
+  with revocation always taking precedence over trust.
+
 * Added a new config option `utf8_decode_errors` for handling UTF-8
   decode errors when parsing certain fields in SSH packets (disconnect
   error, debug message, userauth banner, channel open failure reason,

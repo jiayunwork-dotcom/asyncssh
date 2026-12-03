@@ -27,8 +27,8 @@
 import binascii
 from hashlib import sha1
 import hmac
-from typing import Callable, Dict, List, Optional
-from typing import Sequence, Tuple, Union, cast
+from typing import Callable, Dict, List, Optional, Tuple
+from typing import Sequence, Union, cast
 
 try:
     from .crypto import X509NamePattern
@@ -280,6 +280,101 @@ class SSHKnownHosts:
 
         return (host_keys, ca_keys, revoked_keys, x509_certs, revoked_certs,
                 x509_subjects, revoked_subjects)
+
+
+class SSHLiveHostPolicy:
+    """A replaceable host key trust policy for a live SSH connection
+
+       This class holds a set of host key trust rules in OpenSSH
+       known_hosts format, restricted to plain public key entries and
+       ``@revoked`` markers. Unlike :class:`SSHKnownHosts`, every
+       non-comment, non-empty line must be well-formed and contain a
+       plain public key; certificates, certificate authority entries,
+       X.509 subject names, and unparseable keys are not allowed.
+
+       Rules can be replaced atomically while a connection is open by
+       constructing a new policy and swapping it in. When a key matches
+       both a trusted entry and a ``@revoked`` entry, revocation takes
+       precedence.
+
+    """
+
+    def __init__(self, data: Union[str, bytes] = ''):
+        if isinstance(data, bytes):
+            try:
+                data = data.decode('utf-8')
+            except UnicodeDecodeError:
+                raise ValueError(
+                    'Invalid known hosts data: not valid UTF-8') from None
+        elif not isinstance(data, str):
+            raise ValueError(
+                'Invalid known hosts data: expected str or bytes')
+
+        known_hosts = SSHKnownHosts()
+
+        for line in data.splitlines():
+            line = line.strip()
+            if not line or line.startswith('#'):
+                continue
+
+            try:
+                if line.startswith('@'):
+                    marker, pattern, key_data = line[1:].split(None, 2)
+                else:
+                    marker = None
+                    pattern, key_data = line.split(None, 1)
+            except ValueError:
+                raise ValueError(
+                    f'Invalid known hosts entry: {line}') from None
+
+            if marker not in (None, 'revoked'):
+                raise ValueError(
+                    f'Invalid known hosts marker: {marker}') from None
+
+            try:
+                key = import_public_key(key_data)
+            except KeyImportError:
+                raise ValueError(
+                    f'Invalid known hosts key in entry: {line}') from None
+
+            entry = (marker, key, None, None)
+
+            if any(c in pattern for c in '*?|/!'):
+                known_hosts._add_pattern(pattern, entry)
+            else:
+                known_hosts._add_exact(pattern, entry)
+
+        self._known_hosts = known_hosts
+
+    @property
+    def known_hosts(self) -> SSHKnownHosts:
+        """The parsed known_hosts entries backing this policy"""
+
+        return self._known_hosts
+
+    def key_is_trusted(self, host: str, addr: str, port: Optional[int],
+                       key: SSHKey) -> bool:
+        """Return whether the specified host key is currently trusted
+
+           The key must match a trusted plain public key entry for the
+           host, address, and port and must not also match a
+           ``@revoked`` entry. Revocation always takes precedence over
+           trust. Comparison is on the encoded public key data, so a
+           private key holding the same public key compares equal to
+           the records in the policy.
+
+        """
+
+        host_keys, _ca_keys, revoked_keys, _x509_certs, _revoked_x509_certs, \
+            _x509_subjects, _revoked_x509_subjects = \
+            self._known_hosts.match(host, addr, port)
+
+        key_data = key.public_data
+
+        return (not any(revoked.public_data == key_data
+                        for revoked in revoked_keys) and
+                any(trusted.public_data == key_data
+                    for trusted in host_keys))
 
 
 def import_known_hosts(data: str) -> SSHKnownHosts:
